@@ -22,6 +22,8 @@ let files = [];
 let token = store.get();
 let admin = false;
 let busy = false;
+// 파일 이름 -> 등록 시각. 관리자로 로그인했을 때만 채운다.
+const times = new Map();
 
 function size(n) {
   if (n < 1024) return n + ' B';
@@ -29,9 +31,30 @@ function size(n) {
   return (n / 1048576).toFixed(1) + ' MB';
 }
 
+const twoDigits = n => String(n).padStart(2, '0');
+
+function dateText(d) {
+  return `${d.getFullYear()}-${twoDigits(d.getMonth() + 1)}-${twoDigits(d.getDate())}`;
+}
+
+function timeText(d) {
+  return `${twoDigits(d.getHours())}:${twoDigits(d.getMinutes())}:${twoDigits(d.getSeconds())}`;
+}
+
 function today() {
-  const d = new Date(), p = n => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  return dateText(new Date());
+}
+
+function registeredText(f) {
+  if (!admin || !times.has(f.name)) {
+    return f.date;
+  }
+  const registered = new Date(times.get(f.name));
+  // 같은 내용을 다시 올리면 저장 기록이 새로 생기지 않아 예전 시각이 온다. 날짜가 다르면 틀린 시각 대신 날짜만 보인다.
+  if (dateText(registered) !== f.date) {
+    return f.date;
+  }
+  return `${f.date} ${timeText(registered)}`;
 }
 
 const total = list => list.reduce((sum, f) => sum + f.size, 0);
@@ -88,11 +111,29 @@ async function commit(message, tree, change) {
     try {
       await api('PATCH', `git/refs/heads/${BRANCH}`, { sha: c.sha });
       files = next;
-      return;
+      return c.committer.date;
     } catch (e) {
       if (e.status !== 422 || attempt >= 2) throw e;
     }
   }
+}
+
+// 목록에는 날짜만 있어, 이미 올린 파일의 시각은 저장 기록에서 읽는다.
+async function loadTimes() {
+  await Promise.all(files.map(async f => {
+    try {
+      const path = encodeURIComponent('files/' + f.name);
+      const history = await api('GET', `commits?sha=${BRANCH}&path=${path}&per_page=1&t=${Date.now()}`);
+      // 기다리는 동안 새로 올린 파일은 그때 기록한 시각이 더 정확하다.
+      if (history.length && !times.has(f.name)) {
+        times.set(f.name, history[0].commit.committer.date);
+      }
+    } catch (e) {
+      // 시각은 보조 정보다. 못 읽어도 날짜만 보이고 올리기와 삭제는 그대로 된다.
+      console.warn('등록 시각을 읽지 못했습니다.', e.status);
+    }
+  }));
+  draw();
 }
 
 function showProgress(label, ratio, bytes) {
@@ -121,8 +162,9 @@ async function upload(picked) {
     try {
       const body = new Blob(['{"encoding":"base64","content":"', await toBase64(file), '"}'], { type: 'application/json' });
       const blob = await api('POST', 'git/blobs', body, { progress: v => showProgress(label, v, file.size) });
-      await commit('Add file', [{ path: 'files/' + name, mode: '100644', type: 'blob', sha: blob.sha }],
+      const registered = await commit('Add file', [{ path: 'files/' + name, mode: '100644', type: 'blob', sha: blob.sha }],
         list => [{ name, size: file.size, date: today() }, ...list.filter(x => x.name !== name)]);
+      times.set(name, registered);
       done++;
     } catch (e) { failed.push(`${name}: ${why(e)}`); }
   }
@@ -152,7 +194,7 @@ function draw() {
   $('list').hidden = !shown.length;
   $('list').replaceChildren(...shown.map(f => {
     const li = el('li'), info = el('div'), a = el('a', '다운로드');
-    info.append(el('strong', f.name), el('small', `${size(f.size)} · ${f.date}`));
+    info.append(el('strong', f.name), el('small', `${size(f.size)} · ${registeredText(f)}`));
     a.href = 'files/' + encodeURIComponent(f.name);
     a.download = f.name;
     a.setAttribute('aria-label', f.name + ' 다운로드');
@@ -174,6 +216,7 @@ async function enter(key) {
   files = await api('GET', `contents/files.json?ref=${BRANCH}&t=${Date.now()}`, null, { key, raw: true });
   token = key; admin = true; store.set(key);
   draw(); say(count());
+  loadTimes();
 }
 
 // 브라우저 비밀번호 관리자에 저장을 제안한다. 지원하지 않으면 브라우저 기본 동작에 맡긴다.
@@ -185,6 +228,7 @@ function remember(key) {
 $('admin').onclick = () => {
   if (admin) {
     token = ''; admin = false; store.set('');
+    times.clear();
     draw(); say(count());
   } else {
     $('msg').textContent = '';
