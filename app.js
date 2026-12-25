@@ -161,6 +161,12 @@ async function enter(key) {
   draw(); say(`관리자 모드 · 파일 ${files.length}개`);
 }
 
+// 브라우저 비밀번호 관리자에 저장을 제안한다. 지원하지 않으면 브라우저 기본 동작에 맡긴다.
+function remember(key) {
+  if (!window.PasswordCredential) return;
+  navigator.credentials.store(new PasswordCredential({ id: $('user').value, password: key })).catch(() => {});
+}
+
 $('admin').onclick = () => {
   if (admin) {
     token = ''; admin = false; store.set('');
@@ -173,10 +179,10 @@ $('admin').onclick = () => {
 $('login').onsubmit = async e => {
   e.preventDefault();
   const key = $('token').value.trim();
-  $('token').value = '';
+
   if (!/^[\x21-\x7e]+$/.test(key)) { say('키 형식이 올바르지 않습니다.'); return; }
   say('키를 확인하는 중입니다.');
-  try { await enter(key); } catch (err) { say(why(err)); }
+  try { await enter(key); $('token').value = ''; remember(key); } catch (err) { say(why(err)); }
 };
 $('pick').onchange = e => { const l = [...e.target.files]; e.target.value = ''; upload(l); };
 for (const type of ['dragover', 'dragleave', 'drop']) $('up').addEventListener(type, e => {
