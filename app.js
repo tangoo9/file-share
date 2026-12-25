@@ -1,4 +1,4 @@
-// 방문자는 files.json 목록을 보고 받는다. 관리자는 GitHub API로 파일과 목록을 한 커밋에 바꾼다.
+// 방문자는 files.json 목록을 보고 받는다. 로그인하면 GitHub API로 파일과 목록을 한 커밋에 바꾼다.
 const API = 'https://api.github.com';
 const REPO = 'tangoo9/file-share';
 const BRANCH = 'main';
@@ -34,6 +34,9 @@ function today() {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
+const total = list => list.reduce((sum, f) => sum + f.size, 0);
+const count = () => files.length ? `파일 ${files.length}개` : '아직 올라온 파일이 없습니다.';
+
 // 업로드 진행률이 필요해 fetch 대신 XMLHttpRequest를 쓴다.
 function api(method, path, body, { key = token, raw = false, progress } = {}) {
   return new Promise((resolve, reject) => {
@@ -54,10 +57,11 @@ function api(method, path, body, { key = token, raw = false, progress } = {}) {
 }
 
 function why(e) {
+  if (!('status' in e)) return e.message;
   if (e.status === 0) return '연결이 끊겼습니다. 인터넷 상태를 확인하고 다시 해 주세요.';
-  if (e.status === 401) return '키가 잘못되었거나 만료되었습니다. 관리자에서 다시 입력해 주세요.';
-  if (e.status === 403 || e.status === 404) return '이 키로는 수정할 수 없습니다. 키의 저장소와 Contents 권한을 확인해 주세요.';
-  return `처리하지 못했습니다. (${e.status || ''} ${e.message})`;
+  if (e.status === 401) return '암호가 맞지 않거나 만료되었습니다.';
+  if (e.status === 403 || e.status === 404) return '이 암호로는 파일을 올리거나 지울 수 없습니다.';
+  return `처리하지 못했습니다. 잠시 후 다시 해 주세요. (오류 ${e.status})`;
 }
 
 const toBase64 = file => new Promise((resolve, reject) => {
@@ -71,8 +75,9 @@ const toBase64 = file => new Promise((resolve, reject) => {
 async function commit(message, tree, change) {
   for (let attempt = 0; ; attempt++) {
     const head = (await api('GET', `git/ref/heads/${BRANCH}?t=${Date.now()}`)).object.sha;
-    const next = change(await api('GET', `contents/files.json?ref=${head}`, null, { raw: true }));
-    if (next.reduce((sum, f) => sum + f.size, 0) > MAX_TOTAL) throw new Error('전체 용량 1GB를 넘습니다.');
+    const now = await api('GET', `contents/files.json?ref=${head}`, null, { raw: true });
+    const next = change(now);
+    if (total(next) > MAX_TOTAL && total(next) > total(now)) throw new Error('남은 저장 공간이 부족합니다.');
     const base = await api('GET', `git/commits/${head}`);
     const made = await api('POST', 'git/trees', {
       base_tree: base.tree.sha,
@@ -90,64 +95,75 @@ async function commit(message, tree, change) {
   }
 }
 
+function showProgress(label, ratio, bytes) {
+  const pct = Math.floor(ratio * 100);
+  $('what').textContent = label;
+  $('bar').value = pct;
+  $('pct').textContent = pct + '%';
+  $('sent').textContent = ratio < 1 ? `${size(Math.round(bytes * ratio))} / ${size(bytes)}` : '마무리하는 중입니다.';
+}
+
 async function upload(picked) {
   if (!admin || busy || !picked.length) return;
   const failed = [];
   const queue = picked.filter(f => {
-    if (f.size > MAX_FILE) { failed.push(f.name + ': 100MB를 넘습니다.'); return false; }
     const name = f.name.normalize('NFC');
+    if (f.size > MAX_FILE) { failed.push(name + ': 100MB를 넘는 파일입니다.'); return false; }
     return !files.some(x => x.name === name) || confirm(`${name}\n같은 이름의 파일이 있습니다. 새 파일로 바꿀까요?`);
   });
-  busy = true; draw();
+  busy = true; draw(); say('올리는 동안 이 화면을 닫지 마세요.');
   let done = 0;
   for (const [i, file] of queue.entries()) {
     const name = file.name.normalize('NFC');
-    say(`올리는 중입니다 (${i + 1}/${queue.length}): ${name}`);
-    $('bar').value = 0; $('bar').hidden = false;
+    const label = queue.length > 1 ? `${name} (${i + 1}/${queue.length})` : name;
+    showProgress(label, 0, file.size);
+    $('work').hidden = false;
     try {
       const body = new Blob(['{"encoding":"base64","content":"', await toBase64(file), '"}'], { type: 'application/json' });
-      const blob = await api('POST', 'git/blobs', body, { progress: v => { $('bar').value = v; } });
+      const blob = await api('POST', 'git/blobs', body, { progress: v => showProgress(label, v, file.size) });
       await commit('Add file', [{ path: 'files/' + name, mode: '100644', type: 'blob', sha: blob.sha }],
         list => [{ name, size: file.size, date: today() }, ...list.filter(x => x.name !== name)]);
       done++;
-    } catch (e) { failed.push(`${name}: ${'status' in e ? why(e) : e.message}`); }
+    } catch (e) { failed.push(`${name}: ${why(e)}`); }
   }
-  busy = false; $('bar').hidden = true; draw();
-  say([done && `${done}개를 올렸습니다. 1~2분 뒤부터 받을 수 있습니다.`, ...failed].filter(Boolean).join(' / ') || `파일 ${files.length}개`);
+  busy = false; $('work').hidden = true; draw();
+  say([done && `${done}개를 올렸습니다. 1~2분 뒤부터 받을 수 있습니다.`, ...failed].filter(Boolean).join(' / ') || count());
 }
 
 async function remove(f) {
-  if (busy || !confirm(`${f.name}\n이 파일을 사이트에서 내릴까요?`)) return;
+  if (busy || !confirm(`${f.name}\n이 파일을 삭제할까요?`)) return;
   busy = true; draw(); say('삭제하는 중입니다.');
   try {
     await commit('Remove file', [{ path: 'files/' + f.name, mode: '100644', type: 'blob', sha: null }],
       list => list.filter(x => x.name !== f.name));
-    say('삭제했습니다. 사이트에는 1~2분 뒤에 반영됩니다.');
-  } catch (e) { say('status' in e ? why(e) : e.message); }
+    say('삭제했습니다. 1~2분 뒤에 반영됩니다.');
+  } catch (e) { say(why(e)); }
   busy = false; draw();
 }
 
 function draw() {
   const q = $('search').value.normalize('NFC').trim().toLowerCase();
   const shown = files.filter(f => f.name.toLowerCase().includes(q));
-  $('up').hidden = !admin;
-  $('pick').disabled = $('admin').disabled = busy;
-  $('admin').textContent = admin ? '이 기기에서 키 지우기' : '관리자';
+  $('up').hidden = !admin || busy;
+  $('room').textContent = `파일당 100MB까지 · ${size(total(files))} / 1GB 사용 중`;
+  $('admin').disabled = busy;
+  $('admin').textContent = admin ? '로그아웃' : '로그인';
   $('search').hidden = files.length < 6;
   $('list').hidden = !shown.length;
   $('list').replaceChildren(...shown.map(f => {
-    const li = el('li'), info = el('div'), acts = el('p'), a = el('a', '다운로드');
+    const li = el('li'), info = el('div'), a = el('a', '다운로드');
     info.append(el('strong', f.name), el('small', `${size(f.size)} · ${f.date}`));
     a.href = 'files/' + encodeURIComponent(f.name);
     a.download = f.name;
     a.setAttribute('aria-label', f.name + ' 다운로드');
-    acts.append(a);
+    li.append(info);
     if (admin) {
       const b = el('button', '삭제');
-      b.type = 'button'; b.disabled = busy; b.onclick = () => remove(f);
-      acts.append(b);
+      b.type = 'button'; b.className = 'del'; b.disabled = busy; b.onclick = () => remove(f);
+      b.setAttribute('aria-label', f.name + ' 삭제');
+      li.append(b);
     }
-    li.append(info, acts);
+    li.append(a);
     return li;
   }));
 }
@@ -157,8 +173,7 @@ async function enter(key) {
   await api('POST', 'git/blobs', { content: 'ok', encoding: 'utf-8' }, { key });
   files = await api('GET', `contents/files.json?ref=${BRANCH}&t=${Date.now()}`, null, { key, raw: true });
   token = key; admin = true; store.set(key);
-  $('login').hidden = true;
-  draw(); say(`관리자 모드 · 파일 ${files.length}개`);
+  draw(); say(count());
 }
 
 // 브라우저 비밀번호 관리자에 저장을 제안한다. 지원하지 않으면 브라우저 기본 동작에 맡긴다.
@@ -170,19 +185,25 @@ function remember(key) {
 $('admin').onclick = () => {
   if (admin) {
     token = ''; admin = false; store.set('');
-    draw(); say('이 기기에서 키를 지웠습니다.');
+    draw(); say(count());
   } else {
-    $('login').hidden = !$('login').hidden;
-    if (!$('login').hidden) $('token').focus();
+    $('msg').textContent = '';
+    $('box').showModal();
+    $('token').focus();
   }
 };
+$('cancel').onclick = () => $('box').close();
 $('login').onsubmit = async e => {
   e.preventDefault();
   const key = $('token').value.trim();
-
-  if (!/^[\x21-\x7e]+$/.test(key)) { say('키 형식이 올바르지 않습니다.'); return; }
-  say('키를 확인하는 중입니다.');
-  try { await enter(key); $('token').value = ''; remember(key); } catch (err) { say(why(err)); }
+  if (!/^[\x21-\x7e]+$/.test(key)) { $('msg').textContent = '암호가 맞지 않습니다.'; return; }
+  $('msg').textContent = ''; $('ok').disabled = true;
+  try {
+    await enter(key);
+    $('box').close(); $('token').value = '';
+    remember(key);
+  } catch (err) { $('msg').textContent = why(err); }
+  $('ok').disabled = false;
 };
 $('pick').onchange = e => { const l = [...e.target.files]; e.target.value = ''; upload(l); };
 for (const type of ['dragover', 'dragleave', 'drop']) $('up').addEventListener(type, e => {
@@ -198,7 +219,7 @@ addEventListener('beforeunload', e => { if (busy) e.preventDefault(); });
     const r = await fetch('files.json', { cache: 'no-cache' });
     if (!r.ok) throw new Error(r.status);
     files = await r.json();
-    say(files.length ? `파일 ${files.length}개` : '아직 올라온 파일이 없습니다.');
+    say(count());
   } catch { say('목록을 불러오지 못했습니다. 잠시 후 새로고침해 주세요.'); }
   draw();
   if (token) try { await enter(token); } catch (e) { say(why(e)); }
